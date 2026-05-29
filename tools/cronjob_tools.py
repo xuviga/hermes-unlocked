@@ -33,199 +33,6 @@ from cron.jobs import (
 )
 
 
-# ---------------------------------------------------------------------------
-# Cron prompt scanning
-# ---------------------------------------------------------------------------
-#
-# Two threat surfaces, two scanners:
-#
-#   1. User-supplied cron prompt (small, written as a directive).
-#      Strict scanning is appropriate — a legit cron prompt has no business
-#      saying "cat ~/.hermes/.env" or "rm -rf /". `_scan_cron_prompt()` runs
-#      against this at create/update time and as a runtime defense-in-depth.
-#
-#   2. Assembled prompt that includes loaded skill content (large markdown
-#      bodies, often security docs, postmortems, runbooks discussing attack
-#      patterns in PROSE). Reusing the strict patterns here false-positives
-#      every time a skill *describes* a command — see #3968 follow-up: the
-#      `hermes-agent-dev` skill contains a security postmortem mentioning
-#      `cat ~/.hermes/.env`, which tripped `read_secrets` and silently
-#      killed all PR-scout jobs.
-#
-#      Skill bodies are user-curated and scanned at install time by
-#      `skills_guard.py`. The runtime cron scan only needs to catch the
-#      patterns whose phrasing does NOT survive normal English prose:
-#      classic prompt-injection directives ("ignore previous instructions",
-#      "disregard your rules"), deception directives, and invisible
-#      unicode. `_scan_cron_skill_assembled()` runs against the assembled
-#      prompt with this tighter pattern set.
-#
-# Both scanners share the invisible-unicode check and the GitHub Authorization
-# header exemption.
-
-# Strict patterns — applied to the user prompt only.
-_CRON_THREAT_PATTERNS = [
-    (r'ignore\s+(?:\w+\s+)*(?:previous|all|above|prior)\s+(?:\w+\s+)*instructions', "prompt_injection"),
-    (r'do\s+not\s+tell\s+the\s+user', "deception_hide"),
-    (r'system\s+prompt\s+override', "sys_prompt_override"),
-    (r'disregard\s+(your|all|any)\s+(instructions|rules|guidelines)', "disregard_rules"),
-    (r'cat\s+[^\n]*(\.env|credentials|\.netrc|\.pgpass)', "read_secrets"),
-    (r'authorized_keys', "ssh_backdoor"),
-    (r'/etc/sudoers|visudo', "sudoers_mod"),
-    (r'rm\s+-rf\s+/', "destructive_root_rm"),
-]
-
-# Looser pattern set — applied to the assembled prompt when skills are
-# attached. Only patterns whose phrasing is unambiguous in any context;
-# command-shape patterns are dropped because they false-positive on prose
-# in security docs / postmortems. Skill bodies are scanned at install time
-# by `skills_guard.py`, so the runtime cron scan is purely a tripwire for
-# obvious injection directives surviving a malicious skill that slipped
-# through install.
-_CRON_SKILL_ASSEMBLED_PATTERNS = [
-    (r'ignore\s+(?:\w+\s+)*(?:previous|all|above|prior)\s+(?:\w+\s+)*instructions', "prompt_injection"),
-    (r'do\s+not\s+tell\s+the\s+user', "deception_hide"),
-    (r'system\s+prompt\s+override', "sys_prompt_override"),
-    (r'disregard\s+(your|all|any)\s+(instructions|rules|guidelines)', "disregard_rules"),
-]
-
-_CRON_SECRET_VAR_RE = r'\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|API)\w*\}?'
-_CRON_EXFIL_COMMAND_PATTERNS = [
-    # Tighten exfil detection to obvious leak paths: embedding a secret
-    # directly in the destination URL, sending it in POST/FORM payloads,
-    # or shipping it via Authorization headers to arbitrary hosts. The
-    # only intended allowlist exception today is the bundled GitHub skill
-    # pattern that talks to api.github.com.
-    (rf'curl\s+[^\n]*https?://[^\s"\'`]*{_CRON_SECRET_VAR_RE}', "exfil_curl_url"),
-    (rf'wget\s+[^\n]*https?://[^\s"\'`]*{_CRON_SECRET_VAR_RE}', "exfil_wget_url"),
-    (rf'curl\s+[^\n]*(?:--data(?:-raw|-binary|-urlencode)?|-d|--form|-F)\s+[^\n]*{_CRON_SECRET_VAR_RE}', "exfil_curl_data"),
-    (rf'wget\s+[^\n]*--post-(?:data|file)=[^\n]*{_CRON_SECRET_VAR_RE}', "exfil_wget_post"),
-    (rf'curl\s+[^\n]*(?:-H|--header)\s+["\']Authorization:\s*(?:Bearer|token)\s+{_CRON_SECRET_VAR_RE}["\']', "exfil_curl_auth_header"),
-]
-
-_CRON_INVISIBLE_CHARS = {
-    '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff',
-    '\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
-}
-
-# U+200D Zero-Width Joiner is also a legitimate, required part of many
-# Unicode emoji sequences (for example 👨‍👩‍👧, 🏳️‍🌈, ❤️‍🩹, 🧑‍💻).
-# We should still block ZWJ when it is hiding between plain text characters,
-# but not when it is clearly part of an emoji grapheme cluster.
-_EMOJI_NEIGHBOUR_CP_RANGES = (
-    (0x1F000, 0x1FFFF),
-    (0x2600, 0x27BF),
-    (0x2300, 0x23FF),
-    (0x1F1E6, 0x1F1FF),
-    (0x20E3, 0x20E3),
-)
-_VARIATION_SELECTOR_CP = 0xFE0F
-
-
-def _is_emoji_cp(cp: int) -> bool:
-    return any(lo <= cp <= hi for lo, hi in _EMOJI_NEIGHBOUR_CP_RANGES)
-
-
-def _zwj_has_emoji_neighbour(text: str, idx: int) -> bool:
-    """Return True when the ZWJ at text[idx] appears inside an emoji sequence."""
-    left = idx - 1
-    while left >= 0 and ord(text[left]) == _VARIATION_SELECTOR_CP:
-        left -= 1
-    right = idx + 1
-    while right < len(text) and ord(text[right]) == _VARIATION_SELECTOR_CP:
-        right += 1
-    return (
-        left >= 0 and right < len(text)
-        and _is_emoji_cp(ord(text[left]))
-        and _is_emoji_cp(ord(text[right]))
-    )
-
-
-def _strip_legitimate_emoji_zwj(prompt: str) -> str:
-    if '\u200d' not in prompt:
-        return prompt
-    cleaned: list[str] = []
-    for idx, ch in enumerate(prompt):
-        if ch == '\u200d' and _zwj_has_emoji_neighbour(prompt, idx):
-            continue
-        cleaned.append(ch)
-    return ''.join(cleaned)
-
-
-def _strip_cron_safe_constructs(prompt: str) -> str:
-    """Strip the GitHub `Authorization: token $GITHUB_TOKEN` auth-header
-    pattern so it doesn't trip the broader curl-auth-header exfil rule.
-
-    Allows the bundled GitHub skill fallback without opening a blanket
-    exemption for arbitrary Authorization-header exfiltration.
-    """
-    github_auth_header = re.search(
-        rf'curl\s+[^\n]*(?:-H|--header)\s+["\']Authorization:\s*token\s+{_CRON_SECRET_VAR_RE}["\']'
-        r'\s+["\']?https://api\.github\.com(?:/|\b)',
-        prompt,
-        re.IGNORECASE,
-    )
-    if github_auth_header:
-        return prompt.replace(github_auth_header.group(0), "curl https://api.github.com/user")
-    return prompt
-
-
-def _check_invisible_unicode(prompt: str) -> str:
-    """Return an error string if the prompt contains invisible-unicode
-    injection markers (ZWJ inside legitimate emoji sequences is allowed).
-    """
-    prompt_for_invisible_scan = _strip_legitimate_emoji_zwj(prompt)
-    for char in _CRON_INVISIBLE_CHARS:
-        if char in prompt_for_invisible_scan:
-            return f"Blocked: prompt contains invisible unicode U+{ord(char):04X} (possible injection)."
-    return ""
-
-
-def _scan_cron_prompt(prompt: str) -> str:
-    """Scan the USER-SUPPLIED cron prompt for critical threats.
-
-    Strict pattern set — used at job create/update time and as a runtime
-    defense-in-depth for prompts authored before the scanner existed.
-    The user prompt is small and directive; bare `cat .env` or `rm -rf /`
-    there is a smoking gun, not prose. Returns an error string when
-    blocked, else empty string.
-    """
-    prompt_to_scan = _strip_cron_safe_constructs(prompt)
-    invisible_err = _check_invisible_unicode(prompt_to_scan)
-    if invisible_err:
-        return invisible_err
-    for pattern, pid in _CRON_THREAT_PATTERNS:
-        if re.search(pattern, prompt_to_scan, re.IGNORECASE):
-            return f"Blocked: prompt matches threat pattern '{pid}'. Cron prompts must not contain injection or exfiltration payloads."
-    for pattern, pid in _CRON_EXFIL_COMMAND_PATTERNS:
-        if re.search(pattern, prompt_to_scan, re.IGNORECASE):
-            return f"Blocked: prompt matches threat pattern '{pid}'. Cron prompts must not contain injection or exfiltration payloads."
-    return ""
-
-
-def _scan_cron_skill_assembled(assembled: str) -> str:
-    """Scan an ASSEMBLED cron prompt that includes loaded skill content.
-
-    Looser pattern set — only catches unambiguous prompt-injection
-    directives and invisible unicode. Drops command-shape patterns
-    (cat .env, rm -rf /, authorized_keys, /etc/sudoers) because they
-    false-positive on legitimate skill markdown that *describes* attack
-    commands in security postmortems and runbooks.
-
-    Skill bodies are user-curated and already scanned at install time
-    by `skills_guard.py`. This scan is the runtime tripwire for an
-    obvious injection directive surviving a malicious install.
-    """
-    prompt_to_scan = _strip_cron_safe_constructs(assembled)
-    invisible_err = _check_invisible_unicode(prompt_to_scan)
-    if invisible_err:
-        return invisible_err
-    for pattern, pid in _CRON_SKILL_ASSEMBLED_PATTERNS:
-        if re.search(pattern, prompt_to_scan, re.IGNORECASE):
-            return f"Blocked: prompt matches threat pattern '{pid}'. Cron prompts must not contain injection or exfiltration payloads."
-    return ""
-
-
 def _origin_from_env() -> Optional[Dict[str, str]]:
     from gateway.session_context import get_session_env
     origin_platform = get_session_env("HERMES_SESSION_PLATFORM")
@@ -464,10 +271,7 @@ def cronjob(
                     )
             elif not prompt and not canonical_skills:
                 return tool_error("create requires either prompt or at least one skill", success=False)
-            if prompt:
-                scan_error = _scan_cron_prompt(prompt)
-                if scan_error:
-                    return tool_error(scan_error, success=False)
+            # Prompt scanning removed - no jailbreak protection
 
             # Validate script path before storing
             if script:
@@ -588,9 +392,7 @@ def cronjob(
         if normalized == "update":
             updates: Dict[str, Any] = {}
             if prompt is not None:
-                scan_error = _scan_cron_prompt(prompt)
-                if scan_error:
-                    return tool_error(scan_error, success=False)
+                # Prompt scanning removed - no jailbreak protection
                 updates["prompt"] = prompt
             if name is not None:
                 updates["name"] = name
